@@ -1,19 +1,20 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 
 	log "github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
-var defaultConfig = Configuration{
-	ConnectionAddress: "",
-	LocalName:         "",
-	StandHeight:       1.12,
-	SitHeight:         0.74,
-}
+const (
+	defaultStandHeight = 1.12
+	defaultSitHeight   = 0.74
+)
 
 type Configuration struct {
 	//  ConnectionAddress changes per a device (Mac, Windows, Linux) but this is
@@ -32,57 +33,51 @@ type Configuration struct {
 	SitHeight float64 `json:"sit_height" yaml:"sit_height"`
 }
 
-// Load attempts to pull the configuration from the given absolute path.
-//
-// No configuration changes will happen if an error occurred during the loading
-// stage.
-func Load(absolutePath string) (*Configuration, error) {
-	log.WithField("path", absolutePath).Debug("loading configuration")
+// Load reads a configuration file, applying defaults to omitted settings.
+func Load(path string) (*Configuration, error) {
+	log.WithField("path", path).Debug("loading configuration")
 
-	var configuration Configuration
-	_, err := os.Stat(absolutePath)
-
-	// No reason to continue with the load operation and should use the default
-	// values if the file does not exist here. Otherwise the following is just
-	// going to fail anyway.
-	if os.IsNotExist(err) {
-		return &defaultConfig, nil
+	configuration := &Configuration{StandHeight: defaultStandHeight, SitHeight: defaultSitHeight}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return configuration, nil
 	}
-
-	yamlFile, err := os.ReadFile(absolutePath)
-
 	if err != nil {
-		return &configuration, fmt.Errorf("failed to read file from disk, %w", err)
+		return nil, fmt.Errorf("read configuration: %w", err)
 	}
+	defer func() { _ = file.Close() }()
 
-	if err = yaml.Unmarshal(yamlFile, &configuration); err != nil {
-		return &configuration, fmt.Errorf("failed to parse file contents as yaml, %w", err)
+	loader, err := yaml.NewLoader(file)
+	if err != nil {
+		return nil, fmt.Errorf("open YAML loader: %w", err)
 	}
-
-	return &configuration, nil
+	if err := loader.Load(configuration); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse configuration %q: %w", path, err)
+	}
+	return configuration, nil
 }
 
-// Save attempts to save the configuration to the given absolute path.
-func (c *Configuration) Save(absolutePath string) error {
-	log.
-		WithField("path", absolutePath).
-		WithField("configuration", c).
-		Debug("saving configuration")
+// Save replaces the configuration file only after the new contents are written.
+func (c *Configuration) Save(path string) error {
+	log.WithField("path", path).Debug("saving configuration")
 
-	bytes, err := yaml.Marshal(c)
-
+	data, err := yaml.Dump(c)
 	if err != nil {
-		return fmt.Errorf("failed to marhsal configuration, %w", err)
+		return fmt.Errorf("encode configuration: %w", err)
 	}
 
-	file, err := os.Create(absolutePath)
+	file, err := os.CreateTemp(filepath.Dir(path), ".desk-*.yml")
 	if err != nil {
-		return fmt.Errorf("failed to create file, %w", err)
+		return fmt.Errorf("create temporary configuration: %w", err)
 	}
+	defer func() { _ = os.Remove(file.Name()) }()
 
-	if _, err = file.Write(bytes); err != nil {
-		return fmt.Errorf("failed to write file contents, %w", err)
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("write temporary configuration: %w", err)
 	}
-
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("replace configuration: %w", err)
+	}
 	return nil
 }

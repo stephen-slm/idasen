@@ -35,3 +35,6 @@ go.work
 temp
 
 bin
+
+# Local desk settings
+/.desk.yml

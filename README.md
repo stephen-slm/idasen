@@ -1,99 +1,77 @@
-# IDÅSEN Desk - CLI
+# IDÅSEN Desk CLI
 
+![License][license-badge] ![Go][go-version-badge] ![Release][release-version-badge]
 
-![License][license-badge]
-![Go][go-version-badge]
-![Version][release-version-badge]
+Control an IKEA IDÅSEN standing desk over Bluetooth Low Energy. Run `desk` on a computer within Bluetooth range, such as a Raspberry Pi, and use SSH if you want to control it from another device. Disconnect the IKEA phone app first; the desk accepts one Bluetooth connection at a time.
 
-## Why?
+## Install
 
-I own an IKEA IDÅSEN Desk, a standing desk equipped with Bluetooth functionality but lacking configurable buttons.
-Unfortunately, the Bluetooth adapter only accommodates one connected device at a time. To overcome this limitation and
-enable remote control from anywhere within or outside my house, I developed a command-line interface (CLI) tool. This
-tool enables my Raspberry Pi to establish a connection with the desk and act as its controller. All my computers,
-laptops, and phones are configured with SSH certificates, facilitating remote connections. Through SSH, these devices
-can securely connect to the Raspberry Pi and control the desk.
+Download a Linux archive for your architecture from the [releases page](https://github.com/stephen-slm/idasen/releases), extract it, and put `desk` on your `PATH`. Linux and Raspberry Pi OS need a Bluetooth LE adapter, a running BlueZ service, and permission to use that adapter. If the desk is not listed, put it in pairing mode and make sure no other device is connected.
 
-### Operating System Compatibility
+To build from source with [Go 1.27.5](https://go.dev/dl/):
 
-Although the Bluetooth library used supports Windows, Mac, and Linux, the CLI tool is specifically designed for Linux as
-it was developed on a Raspberry Pi platform. Each operating system has its own underlying implementation, tailored to
-the build target. Consequently, attempts to build the tool on platforms other than Linux may result in failure.
-
-### Configuration File
-
-The default values for the sitting and standing positions, along with the connection address for the desk, are stored
-within a YAML file located on disk at the designated `--config` location. By default, this location is relative to the
-binary execution location (`./.desk.yml`). To simplify configuration setup, you can utilize the `desk configure` command
-to generate an initial configuration file with predefined defaults.
-
-## Usage
-
-```bash
-NAME:
-   Idasen CLI - A simple CLI to interface with the Idasen desk
-
-USAGE:
-   desk-cli [global options] command [command options] [arguments...]
-
-COMMANDS:
-   configure  configure the device to connect to.
-   stand      Move the desk to the configured standing position.
-   sit        Move the desk to the configured sitting position.
-   position   Move the desk to the provided position value.
-   toggle     Toggle the desk height between standing and sitting.
-   monitor    Monitor and log the position of the desk as it moves
-   help, h    Shows a list of commands or help for one command
-
-GLOBAL OPTIONS:
-   --help, -h  show help (default: false)
+```sh
+git clone https://github.com/stephen-slm/idasen.git
+cd idasen
+make build
+./bin/desk --help
 ```
 
-To see any additional configuration options for a given command you can run the 
-following to see the output for a single command.
+Linux is the primary target. On macOS, building requires the Xcode Command Line Tools and running requires Bluetooth permission for the terminal. Device addresses are platform-specific, so run `configure` again if you move the CLI to another host. Windows is not tested.
 
-```bash
-desk help $COMMAND
-# desk help stand
+## Set up
+
+```sh
+desk configure
+desk height
 ```
 
-### Configure
+Select the desk by name or address and press Enter to save it. Press Esc or `q` to quit without saving. By default, the CLI reads `./.desk.yml` relative to the current working directory, not the executable. Use the same `--config` path for setup and later commands, especially when connecting over SSH:
 
-The configure command will display a list of bluetooth devices currently
-connected to your adapter or broadcasting. Selecting the given device will
-save the localised name and address to the configuration file for execution.
+```sh
+desk --config "$HOME/.desk.yml" configure
+desk --config "$HOME/.desk.yml" sit
+```
 
+The configuration file has four keys:
 
-<p>
-    <img src="./assets/desk_configure.gif" width="600" alt="Desk Configuration">
-</p>
+```yaml
+connection_address: "AA:BB:CC:DD:EE:FF" # Example Linux address; set by configure
+local_name: "IDASEN"                   # Set by configure
+sit_height: 0.74
+stand_height: 1.12
+```
 
-### Standing
+Heights are in metres. Edit the two preset heights to make them permanent; movement commands accept values from `0.62` to `1.27` inclusive.
 
-Move the desk from the current position to the configured standing position.
+## Commands
 
-<p>
-    <img src="./assets/desk_stand.gif" width="600" alt="Desk Standing">
-</p>
+| Command | What it does |
+| --- | --- |
+| `desk configure` | Scan for Bluetooth devices and save the selected desk. |
+| `desk height` | Read and log the current height in metres. |
+| `desk sit --sit-height 0.76` | Move to the sitting preset, or use a one-time override. |
+| `desk stand --stand-height 1.10` | Move to the standing preset, or use a one-time override. |
+| `desk position 1.05` | Move to an exact target height, subject to the desk’s positioning tolerance. |
+| `desk toggle` | Move to the preset farther from the current height. Accepts both preset overrides. |
+| `desk monitor` | Log height changes until interrupted. |
 
-### Sitting
+Run `desk help <command>` for command options. Use `--verbose` for diagnostics and Ctrl+C to cancel monitoring or movement. Keep the desk’s path clear while moving it remotely.
 
-Move the desk from the current position to the configured sitting position.
+<details>
+<summary>Command demos</summary>
 
-<p>
-    <img src="./assets/desk_sit.gif" width="600" alt="Desk Sitting">
-</p>
+<img src="./assets/desk_configure.gif" width="600" alt="Selecting the desk in the configuration screen">
+<img src="./assets/desk_stand.gif" width="600" alt="Moving to the standing preset">
+<img src="./assets/desk_sit.gif" width="600" alt="Moving to the sitting preset">
+<img src="./assets/desk_monitor.gif" width="600" alt="Monitoring changes in desk height">
 
-### Monitoring
+</details>
 
-Connect to the desk and monitor the height as it changes during manual operation.
+## Development
 
-<p>
-    <img src="./assets/desk_monitor.gif" width="600" alt="Desk Monitoring">
-</p>
+`make test` runs the hardware-free tests with the race detector; `make lint` runs the pinned golangci-lint version.
 
-[license-badge]: https://img.shields.io/github/license/stephensli/idasen-desk?style=flat-square
-
-[go-version-badge]: https://img.shields.io/github/go-mod/go-version/stephensli/idasen-desk?style=flat-square
-
-[release-version-badge]: https://img.shields.io/github/v/release/stephensli/idasen-desk?style=flat-square
+[license-badge]: https://img.shields.io/github/license/stephen-slm/idasen?style=flat-square
+[go-version-badge]: https://img.shields.io/github/go-mod/go-version/stephen-slm/idasen?style=flat-square
+[release-version-badge]: https://img.shields.io/github/v/release/stephen-slm/idasen?style=flat-square
