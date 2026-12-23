@@ -1,106 +1,159 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
+
 	"idasen-desk/internal/blue"
 	"idasen-desk/internal/config"
-	"strings"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	log "github.com/sirupsen/logrus"
-	"github.com/urfave/cli/v2"
-	"tinygo.org/x/bluetooth"
 )
 
-func handleSelectionOfDevice(o *bluetooth.ScanResult, c *config.Configuration, path string) {
-	c.ConnectionAddress = o.Address.String()
-	c.LocalName = o.LocalName()
-
-	if err := c.Save(path); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func HeaderPrimitive(c *config.Configuration) tview.Primitive {
-	name := c.ConnectionAddress
-
-	if c.LocalName != "" {
-		name = fmt.Sprintf("%s (%s)", name, c.LocalName)
-	}
-
-	value := tview.NewTextView().
-		SetTextAlign(tview.AlignCenter).
-		SetText(fmt.Sprintf("current: %s", name))
-
-	value.SetBackgroundColor(tcell.ColorDefault)
-	return value
-}
-
-func Configure(_ *cli.Context, args InputFlags) (err error) {
-	configuration, err := config.Load(args.ConfigPath)
+func Configure(ctx context.Context, path string) error {
+	configuration, err := config.Load(path)
 	if err != nil {
 		return err
 	}
 
-	done := make(chan struct{})
-
-	values, err := blue.UniqueScan(done)
-	if err != nil {
-		return fmt.Errorf("failed to start unique scan, %w", err)
+	device, err := pickDevice(ctx, configuration)
+	if device == nil {
+		return err
 	}
 
-	list := tview.NewList()
+	configuration.ConnectionAddress = device.Address
+	configuration.LocalName = device.LocalName
+	if saveErr := configuration.Save(path); saveErr != nil {
+		return errors.Join(err, fmt.Errorf("save selected Bluetooth device: %w", saveErr))
+	}
+	return err
+}
 
-	grid := tview.NewGrid().
-		SetRows(3, 0, 3).
-		SetColumns(30, 0, 30).
-		SetBorders(true).
-		AddItem(HeaderPrimitive(configuration), 0, 0, 1, 3, 0, 0, false)
+func pickDevice(ctx context.Context, configuration *config.Configuration) (_ *blue.ScanDevice, err error) {
+	screen, err := tcell.NewScreen()
+	if err != nil {
+		return nil, fmt.Errorf("create device picker screen: %w", err)
+	}
+	if err := screen.Init(); err != nil {
+		return nil, fmt.Errorf("initialize device picker screen: %w", err)
+	}
 
-	grid.AddItem(list, 1, 0, 1, 3, 0, 0, true)
-
-	grid.SetBackgroundColor(tcell.ColorDefault)
-	list.SetBackgroundColor(tcell.ColorDefault)
-
-	var scanResults []*bluetooth.ScanResult
-	app := tview.NewApplication()
-
-	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		switch event.Key() {
-		case tcell.KeyEsc:
-		case tcell.Key('q'):
-			app.Stop()
-			return event
-		}
-		return event
-	})
-
+	scanContext, cancel := context.WithCancel(ctx)
+	devices := make(chan blue.ScanDevice)
+	scanDone := make(chan struct{})
+	var scanErr error
 	go func() {
-		for value := range values {
-			scanResults = append(scanResults, value)
-
-			name := value.Address.String()
-			if value.LocalName() != "" {
-				name = fmt.Sprintf("%s: %s", value.Address.String(),
-					strings.TrimSpace(value.LocalName()))
-			}
-
-			list.AddItem(name, "", rune(96+len(scanResults)), func() {
-				handleSelectionOfDevice(
-					scanResults[list.GetCurrentItem()],
-					configuration,
-					args.ConfigPath,
-				)
-				defer close(done)
-				defer app.Stop()
-			})
-
-			app.Draw()
+		defer close(scanDone)
+		scanErr = blue.WatchDevices(scanContext, devices)
+	}()
+	defer func() {
+		cancel()
+		screen.Fini()
+		<-scanDone
+		if scanErr != nil {
+			err = errors.Join(err, scanErr)
 		}
 	}()
 
-	return app.SetRoot(grid, true).
-		EnableMouse(false).
-		Run()
+	return runDevicePicker(ctx, screen, configuration, devices, scanDone)
+}
+
+func runDevicePicker(ctx context.Context, screen tcell.Screen, configuration *config.Configuration, devices <-chan blue.ScanDevice, scanDone <-chan struct{}) (*blue.ScanDevice, error) {
+	current := configuration.ConnectionAddress
+	if configuration.LocalName != "" {
+		current += " (" + configuration.LocalName + ")"
+	}
+	label := func(text string) *tview.TextView {
+		view := tview.NewTextView().SetTextAlign(tview.AlignCenter).SetText(text)
+		view.SetBackgroundColor(tcell.ColorDefault)
+		return view
+	}
+	list := tview.NewList().ShowSecondaryText(false).SetUseStyleTags(false, false)
+	list.SetBackgroundColor(tcell.ColorDefault)
+	grid := tview.NewGrid().
+		SetRows(3, 0, 1).
+		SetColumns(0).
+		SetBorders(true).
+		AddItem(label("current: "+current), 0, 0, 1, 1, 0, 0, false).
+		AddItem(list, 1, 0, 1, 1, 0, 0, true).
+		AddItem(label("↑/↓ navigate   Enter select   Esc/q quit"), 2, 0, 1, 1, 0, 0, false)
+	grid.SetBackgroundColor(tcell.ColorDefault)
+
+	events := make(chan tcell.Event)
+	stopEvents := make(chan struct{})
+	go screen.ChannelEvents(events, stopEvents)
+	defer func() {
+		close(stopEvents)
+		for range events {
+		}
+	}()
+
+	screen.HideCursor()
+	draw := func() {
+		width, height := screen.Size()
+		grid.SetRect(0, 0, width, height)
+		screen.Clear()
+		grid.Draw(screen)
+		screen.Show()
+	}
+	draw()
+
+	var found []blue.ScanDevice
+	rows := make(map[string]int)
+	selected := -1
+	list.SetSelectedFunc(func(index int, _, _ string, _ rune) {
+		selected = index
+	})
+	handleKey := list.InputHandler()
+
+	// One loop owns all widgets, keyboard input, and scan-driven redraws.
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-scanDone:
+			return nil, nil
+		case device := <-devices:
+			row, exists := rows[device.Address]
+			if exists && (device.LocalName == "" || found[row].LocalName == device.LocalName) {
+				continue
+			}
+			text := device.Address
+			if name := strings.TrimSpace(device.LocalName); name != "" {
+				text += ": " + name
+			}
+			if exists {
+				found[row] = device
+				list.SetItemText(row, text, "")
+			} else {
+				rows[device.Address] = len(found)
+				found = append(found, device)
+				list.AddItem(text, "", 0, nil)
+			}
+		case event, ok := <-events:
+			if !ok {
+				return nil, errors.New("device picker terminal closed")
+			}
+			switch event := event.(type) {
+			case *tcell.EventKey:
+				if event.Key() == tcell.KeyEscape || event.Key() == tcell.KeyCtrlC ||
+					(event.Key() == tcell.KeyRune && event.Rune() == 'q') {
+					return nil, nil
+				}
+				handleKey(event, nil)
+				if selected >= 0 {
+					return &found[selected], nil
+				}
+			case *tcell.EventResize:
+			case *tcell.EventError:
+				return nil, event
+			default:
+				continue
+			}
+		}
+		draw()
+	}
 }

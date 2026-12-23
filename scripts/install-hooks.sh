@@ -1,6 +1,6 @@
 #!/bin/bash
 
-HOOK_NAMES="applypatch-msg pre-applypatch post-applypatch pre-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-receive update post-receive post-update pre-auto-gc"
+HOOK_NAMES="pre-push"
 
 # relative folder path of the .git hook based on the execution place of the script.
 GIT_HOOK_DIR=./.git/hooks

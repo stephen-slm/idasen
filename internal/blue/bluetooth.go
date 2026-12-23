@@ -1,78 +1,150 @@
 package blue
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	log "github.com/sirupsen/logrus"
 	"tinygo.org/x/bluetooth"
 )
 
-var adapter = bluetooth.DefaultAdapter
-
-// ConnectToDevice attempts to make a direct bluetooth connection directly to
-// a device based on its address. This requires having a pre-defined
-// understanding of the device, e.g connected to this adapter already.
+// ConnectToDevice opens a Bluetooth connection to a known device address.
 func ConnectToDevice(address bluetooth.Address) (*bluetooth.Device, error) {
-	if enabledErr := adapter.Enable(); enabledErr != nil {
-		return nil, enabledErr
+	adapter := bluetooth.DefaultAdapter
+	if err := adapter.Enable(); err != nil {
+		return nil, err
 	}
 
 	device, err := adapter.Connect(address, bluetooth.ConnectionParams{
 		ConnectionTimeout: bluetooth.NewDuration(time.Second),
 	})
-
-	return device, err
+	if err != nil {
+		return nil, err
+	}
+	if device.Address == (bluetooth.Address{}) {
+		return nil, fmt.Errorf("connect to Bluetooth device %s: no device returned", address.String())
+	}
+	return &device, nil
 }
 
-// UniqueScan starts scanning for devices to connect to and only passes back
-// unique values, stopping the chance of duplicates by address.
-//
-// `done` must be closed to stop the scanning.
-func UniqueScan(done chan struct{}) (chan *bluetooth.ScanResult, error) {
-	if enabledErr := adapter.Enable(); enabledErr != nil {
-		return nil, enabledErr
+// ScanDevice is the address and local name advertised by a Bluetooth device.
+type ScanDevice struct {
+	Address   string
+	LocalName string
+}
+
+// Scan writes advertisements as JSON for the CLI's internal scanner process.
+func Scan(output io.Writer) error {
+	adapter := bluetooth.DefaultAdapter
+	if err := adapter.Enable(); err != nil {
+		return fmt.Errorf("enable Bluetooth: %w", err)
 	}
 
-	output := make(chan *bluetooth.ScanResult)
-	uniqueTracker := map[string]struct{}{}
-
-	// Adapter scan runs in the background and will result in it running
-	// forever if not cancelled. This allows us to set up our own channel flow
-	// and pipe the data back.
+	encoder := json.NewEncoder(output)
+	done := make(chan error, 1)
+	report := func(err error) {
+		select {
+		case done <- err:
+		default:
+		}
+	}
 	go func() {
-		_ = adapter.Scan(func(a *bluetooth.Adapter, result bluetooth.ScanResult) {
-			if _, exists := uniqueTracker[result.Address.String()]; exists {
+		var mu sync.Mutex
+		var writeFailed bool
+		report(adapter.Scan(func(_ *bluetooth.Adapter, result bluetooth.ScanResult) {
+			mu.Lock()
+			defer mu.Unlock()
+			if writeFailed {
 				return
 			}
-
-			uniqueTracker[result.Address.String()] = struct{}{}
-			output <- &result
-		})
+			if err := encoder.Encode(ScanDevice{Address: result.Address.String(), LocalName: result.LocalName()}); err != nil {
+				writeFailed = true
+				report(fmt.Errorf("write Bluetooth advertisement: %w", err))
+			}
+		}))
 	}()
-
-	// Go and wait until `done` is closed and trigger the stop of the scanning,
-	// This should be a clean way to stop the chance of this scanning running
-	// forever.
-	go func() {
-		<-done
-
-		close(output)
-		if err := adapter.StopScan(); err != nil {
-			log.WithError(err).Error("failed to stop adapter scan")
-		}
-	}()
-
-	return output, nil
+	return <-done
 }
 
-// MustParseUUID returns the bluetooth UUID based on the input value otherwise
-// panics with the error if it faults.
-func MustParseUUID(value string) bluetooth.UUID {
-	v, err := bluetooth.ParseUUID(value)
-
+// WatchDevices streams advertisements until ctx is canceled or the scan fails.
+// It does not close devices.
+func WatchDevices(ctx context.Context, devices chan<- ScanDevice) error {
+	executable, err := os.Executable()
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("locate Bluetooth scanner: %w", err)
+	}
+	return watchDevices(ctx, devices, executable, "__scan")
+}
+
+func watchDevices(ctx context.Context, devices chan<- ScanDevice, executable string, args ...string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Scan and StopScan don't synchronize startup and shutdown across
+	// platforms, and stopping from the callback requires an advertisement.
+	// Keep the native scan in a process that can always be killed and reaped.
+	cmd := exec.CommandContext(ctx, executable, args...)
+	var killed atomic.Bool
+	cmd.Cancel = func() error {
+		err := cmd.Process.Kill()
+		if err == nil {
+			killed.Store(true)
+		}
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("open Bluetooth scan stream: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return nil
+		}
+		return fmt.Errorf("start Bluetooth scanner: %w", err)
 	}
 
-	return v
+	readErr := receiveDevices(ctx, stdout, devices)
+	if readErr != nil {
+		cancel()
+	}
+	if err := cmd.Wait(); err != nil && !killed.Load() && !errors.Is(err, ctx.Err()) {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			err = fmt.Errorf("%s (%w)", detail, err)
+		}
+		return errors.Join(readErr, fmt.Errorf("scan for Bluetooth devices: %w", err))
+	}
+	if readErr == nil && ctx.Err() == nil {
+		return errors.New("scan for Bluetooth devices ended unexpectedly")
+	}
+	return readErr
+}
+
+func receiveDevices(ctx context.Context, input io.Reader, devices chan<- ScanDevice) error {
+	decoder := json.NewDecoder(input)
+	for {
+		var device ScanDevice
+		if err := decoder.Decode(&device); err != nil {
+			if errors.Is(err, io.EOF) || (ctx.Err() != nil && errors.Is(err, io.ErrUnexpectedEOF)) {
+				return nil
+			}
+			return fmt.Errorf("read Bluetooth advertisement: %w", err)
+		}
+		select {
+		case devices <- device:
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }

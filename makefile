@@ -1,47 +1,34 @@
-# Install all development cli and build artifacts to the project's `bin` directory.
-export GOBIN=$(CURDIR)/bin
-
-
-install-tools: ## Install all cli into bin directory.
-	@cat build/tools.go | grep "_" | awk '{print $$2}' | xargs go install
+GOLANGCI_LINT_VERSION := v2.16.0
 
 .PHONY: build
-build: ## Builds all cli in this repository.
-	go install ./cmd/...
+build: ## Build the desk CLI to bin/desk.
+	go build -o bin/desk ./cmd/cli
 
 .PHONY: clean
 clean: ## Remove build artifacts.
-	rm -rf $(GOBIN)
-
-.PHONY: generate
-generate: install-tools ## Generate mocks, florence features and other code.
-	@go generate ./...
-	@$(MAKE) fmt
+	rm -rf bin
 
 .PHONY: fmt
-fmt: install-tools ## Format code.
+fmt: ## Format Go sources.
 	go fmt ./...
 
 .PHONY: lint
-lint: install-tools ## Lint code.
-	golangci-lint run --config ./build/.golangci.yml ./...
+lint: ## Lint Go sources.
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --config build/.golangci.yml
 
 .PHONY: test
-test: ## Run all tests.
+test: ## Run tests with the race detector.
 	go test -race ./...
 
 .PHONY: test-coverage
-test-coverage: ## Run all tests and check test coverage
-	@go test -coverprofile=coverage.out ./... ; \
-	cat coverage.out | \
-	awk 'BEGIN {cov=0; stat=0;} $$3!="" { cov+=($$3==1?$$2:0); stat+=$$2; } \
-	END {printf("Total coverage: %.2f%% of statements\n", (cov/stat)*100);}'
-	@go tool cover -html=coverage.out
+test-coverage: ## Run tests and report coverage.
+	go test -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
 
 .PHONY: tidy
-tidy:  ## Tidies-up the code and modules.
-	@go mod tidy
+tidy: ## Reconcile Go dependencies.
+	go mod tidy
 
 .PHONY: help
 help:
-	@grep -E '^[/a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "%-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

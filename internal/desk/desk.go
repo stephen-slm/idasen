@@ -1,308 +1,196 @@
 package desk
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"os"
-	"os/signal"
-	"sync"
-	"syscall"
-	"time"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/errgroup"
 	"tinygo.org/x/bluetooth"
 
 	"idasen-desk/internal/blue"
 )
 
 var (
-	UuidHeight         = blue.MustParseUUID("99fa0021-338a-1024-8a49-009c0215f78a")
-	UuidCommand        = blue.MustParseUUID("99fa0002-338a-1024-8a49-009c0215f78a")
-	UuidReferenceInput = blue.MustParseUUID("99fa0031-338a-1024-8a49-009c0215f78a")
-
-	// UuidAdvSvc - Not currently used but can be used to determine if the given device is a
-	// desk or not. If it is a desk then the deskService (services_uuid) list will contain this uuid.
-	UuidAdvSvc = blue.MustParseUUID("99fa0001-338a-1024-8a49-009c0215f78a")
+	heightUUID         = deskUUID(0x21)
+	commandUUID        = deskUUID(0x02)
+	referenceInputUUID = deskUUID(0x31)
 )
+
+// deskUUID constructs a characteristic UUID from the desk's UUID base.
+func deskUUID(id byte) bluetooth.UUID {
+	return bluetooth.NewUUID([16]byte{0x99, 0xfa, 0x00, id, 0x33, 0x8a, 0x10, 0x24, 0x8a, 0x49, 0x00, 0x9c, 0x02, 0x15, 0xf7, 0x8a})
+}
 
 const (
 	MaxHeight = 1.27
 	MinHeight = 0.62
+
+	heightBytes = 2
 )
 
-type Direction int
+type heightCharacteristic interface {
+	Read([]byte) (int, error)
+	EnableNotifications(func([]byte)) error
+}
 
-const (
-	UNKNOWN Direction = iota
-	UP
-	DOWN
-)
+type commandCharacteristic interface {
+	WriteWithoutResponse([]byte) (int, error)
+}
 
 type Desk struct {
-	name    string
-	address string
-
-	device                 *bluetooth.Device
-	deskService            []bluetooth.DeviceService
-	serviceCharacteristics []bluetooth.DeviceCharacteristic
+	name           string
+	device         *bluetooth.Device
+	height         heightCharacteristic
+	command        commandCharacteristic
+	referenceInput commandCharacteristic
 }
 
-func NewDesk(name, address string, connect bool) (*Desk, error) {
-	desk := &Desk{
-		name:                   name,
-		address:                address,
-		device:                 nil,
-		deskService:            nil,
-		serviceCharacteristics: nil,
+// NewDesk connects to the configured desk and discovers the characteristics
+// needed to control it. The caller must close the desk when finished.
+func NewDesk(name, address string) (*Desk, error) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return nil, errors.New("no desk address configured; run the configure command to select your desk")
+	}
+	parsed, err := parseAddress(address)
+	if err != nil {
+		return nil, err
 	}
 
-	if connect {
-		return desk, desk.Connect()
+	device, err := blue.ConnectToDevice(parsed)
+	if err != nil {
+		return nil, fmt.Errorf("connect to desk at %s: %w", parsed, err)
 	}
 
-	return desk, nil
+	d := &Desk{name: name, device: device}
+	if err := d.discoverCharacteristics(); err != nil {
+		return nil, errors.Join(err, d.Close())
+	}
+	return d, nil
 }
 
-// Connect will attempt to connect to the desk via bluetooth.
-func (d *Desk) Connect() (err error) {
-	mac, _ := bluetooth.ParseMAC(d.address)
-	address := bluetooth.Address{MACAddress: bluetooth.MACAddress{MAC: mac}}
-
-	if d.device, err = blue.ConnectToDevice(address); err != nil {
-		return err
+func (d *Desk) discoverCharacteristics() error {
+	services, err := d.device.DiscoverServices(nil)
+	if err != nil {
+		return fmt.Errorf("discover desk services: %w", err)
+	}
+	for _, service := range services {
+		characteristics, err := service.DiscoverCharacteristics(nil)
+		if err != nil {
+			return fmt.Errorf("discover characteristics for desk service %s: %w", service.UUID(), err)
+		}
+		for i := range characteristics {
+			characteristic := &characteristics[i]
+			switch characteristic.UUID() {
+			case heightUUID:
+				if d.height == nil {
+					d.height = characteristic
+				}
+			case commandUUID:
+				if d.command == nil {
+					d.command = characteristic
+				}
+			case referenceInputUUID:
+				if d.referenceInput == nil {
+					d.referenceInput = characteristic
+				}
+			}
+		}
+		if d.height != nil && d.command != nil && d.referenceInput != nil {
+			return nil
+		}
 	}
 
-	if d.deskService, err = d.device.DiscoverServices(nil); err != nil {
-		return err
+	switch {
+	case d.height == nil:
+		return fmt.Errorf("desk is missing required height characteristic %s", heightUUID)
+	case d.command == nil:
+		return fmt.Errorf("desk is missing required command characteristic %s", commandUUID)
+	default:
+		return fmt.Errorf("desk is missing required reference input characteristic %s", referenceInputUUID)
 	}
+}
 
-	for _, service := range d.deskService {
-		characteristics, _ := service.DiscoverCharacteristics(nil)
-		d.serviceCharacteristics = append(d.serviceCharacteristics, characteristics...)
+// Close disconnects the desk from the Bluetooth adapter.
+func (d *Desk) Close() error {
+	if d.device == nil {
+		return nil
 	}
-
-	_, err = d.GetHeight()
-	return err
+	device := d.device
+	d.device = nil
+	if err := device.Disconnect(); err != nil {
+		return fmt.Errorf("disconnect desk: %w", err)
+	}
+	return nil
 }
 
 func (d *Desk) Name() string {
 	if d.name == "" {
 		return "Desk"
 	}
-
 	return d.name
 }
 
-// GetHeight returns the current height of the desk by direct 1:1 communication
-// and no by a notification. This includes some delay.
+// GetHeight reads the desk's current height in meters.
 func (d *Desk) GetHeight() (float64, error) {
-	characteristic := d.getCharacteristic(UuidHeight)
-
-	if characteristic == nil {
-		return 0, fmt.Errorf("does not have required characteristic: %s", UuidHeight.String())
-	}
-
-	data := make([]byte, 4)
-	_, err := characteristic.Read(data)
-
-	return bytesToMeters(data), err
-}
-
-// Stop tells the desk to stop moving.
-//
-// The desk does not stop automatically unless the safety kicks in.
-func (d *Desk) Stop() error {
-	commandChar := d.getCharacteristic(UuidCommand)
-	referenceChar := d.getCharacteristic(UuidReferenceInput)
-
-	commandStop := []byte{0xFF, 0x00}
-	commandRefInput := []byte{0x01, 0x80}
-
-	var eg errgroup.Group
-
-	eg.Go(func() error {
-		_, err := commandChar.WriteWithoutResponse(commandStop)
-		return err
-	})
-
-	eg.Go(func() error {
-		_, err := referenceChar.WriteWithoutResponse(commandRefInput)
-		return err
-	})
-
-	return eg.Wait()
-}
-
-// Monitor purely listens to the notification events fired by the desk and
-// prints them to the display. Existing only on the control+c calls or hard
-// exits.
-func (d *Desk) Monitor() error {
-	heightCharacteristic := d.getCharacteristic(UuidHeight)
-
-	if err := heightCharacteristic.EnableNotifications(func(buf []byte) {
-		log.Infof("%f", bytesToMeters(buf))
-	}); err != nil {
-		return err
-	}
-
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
-
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	<-c
-
-	return nil
-}
-
-// MoveToTarget move the desk to the specified target float value. Within the
-// constraints of the device min value and max value.
-func (d *Desk) MoveToTarget(target float64) error {
-	if target > MaxHeight {
-		return fmt.Errorf("provided target (%.2f) exceeds maximum height (%.2f)", target, MaxHeight)
-	} else if target < MinHeight {
-		return fmt.Errorf("provided target (%.2f) is below minimum height (%.2f)", target, MinHeight)
-	}
-
-	heightCharacteristic := d.getCharacteristic(UuidHeight)
-	currentHeight, err := d.GetHeight()
-
+	var data [4]byte
+	n, err := d.height.Read(data[:])
 	if err != nil {
-		return fmt.Errorf("failed to get desk height, %w", err)
+		return 0, fmt.Errorf("read desk height: %w", err)
 	}
-
-	previousHeight := currentHeight
-	willMoveUp := target > previousHeight
-
-	log.Infof("moving desk from %.2f to %.2f", previousHeight, target)
-
-	var mu sync.RWMutex
-	getHeight := func() float64 {
-		mu.RLock()
-		defer mu.RUnlock()
-		return currentHeight
+	height, ok := decodeHeight(data[:n])
+	if !ok {
+		return 0, fmt.Errorf("desk height payload is too short: got %d bytes, need at least %d", n, heightBytes)
 	}
+	return height, nil
+}
 
-	setHeight := func(value float64) {
-		mu.Lock()
-		defer mu.Unlock()
-		currentHeight = value
+// Monitor logs valid desk height notifications until the context ends.
+func (d *Desk) Monitor(ctx context.Context) (err error) {
+	if err := d.watchHeight(ctx, func(height float64) { log.Infof("%f", height) }); err != nil {
+		return err
 	}
+	defer d.finishWatchingHeight(&err)
 
-	// Use the implemented notification characteristics to get real time
-	// updates on the position of the desk. Allowing the loop iteration to only
-	// care about directional control.
-	if err = heightCharacteristic.EnableNotifications(func(buf []byte) {
-		log.Debugf("desk height notification: %f", bytesToMeters(buf))
-		setHeight(bytesToMeters(buf))
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (d *Desk) watchHeight(ctx context.Context, onHeight func(float64)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.height.EnableNotifications(func(data []byte) {
+		if height, ok := decodeHeight(data); ok && ctx.Err() == nil {
+			onHeight(height)
+		}
 	}); err != nil {
-		return fmt.Errorf("failed to configure desk hight notifications, %w", err)
+		// The backend may have registered local notification resources before
+		// its enable operation failed.
+		return errors.Join(ctx.Err(), fmt.Errorf("enable desk height notifications: %w", err), d.stopWatchingHeight())
 	}
-
-	for {
-		loopHeight := getHeight()
-
-		differenceRaw := target - loopHeight
-		differenceAbs := math.Abs(differenceRaw)
-
-		log.Debugf("target=%f, current_height=%f previous_height=%f, difference=%f",
-			target, loopHeight, previousHeight, differenceRaw)
-
-		// The device has a moving action to protect the user if it applies
-		// pressure to something when moving. This will result in the desk
-		// moving in the opposite direction when the device detects something.
-		// Moving out th way. If we detect this, stop.
-		//
-		// Only if our difference is not nothing, meaning we are not doing a
-		// minor correction.
-		if (loopHeight < previousHeight && willMoveUp ||
-			loopHeight > previousHeight && !willMoveUp) &&
-			differenceAbs > 0.010 {
-			log.Errorf("stopped moving because desk safety feature kicked in.")
-			return deskMoveSafetyKickIn
-		}
-
-		// If we're either less than 10mm then we need to stop every iteration
-		// so that we don't overshoot
-		if differenceAbs < 0.010 {
-			log.Debugf("hit differnce made: height: %f - difference: %f",
-				loopHeight, differenceRaw)
-
-			if stopErr := d.Stop(); stopErr != nil {
-				return stopErr
-			}
-		}
-
-		// If we are within our tolerance for moving the desk then we can go and
-		// stop. Additionally ensure to stop first to keep in line with our
-		// tolerance. Otherwise, a shift in the difference could occur when
-		// pulling the final destination.
-		//
-		// within 5mm
-		if differenceAbs <= 0.005 {
-			if stopErr := d.Stop(); stopErr != nil {
-				return stopErr
-			}
-
-			// Sleep for the duration of a possible upper limit of a step
-			// duration. This duration was determined from a single `MOVE`
-			// operation.
-			time.Sleep(time.Millisecond * 100)
-			log.Infof("reached target of %.3f, actual: %.3f", target, getHeight())
-			return nil
-		}
-
-		operation := UP
-		if differenceRaw < 0.0 {
-			operation = DOWN
-		}
-
-		// Attempt to move into the correct direction, if it faults, attempt to
-		// stop and return the errors.
-		if err = d.MoveDirection(operation); err != nil {
-			return errors.Join(err, d.Stop())
-		}
-
-		previousHeight = loopHeight
-	}
-}
-
-// MoveDirection Based on the provided direction, the desk will be told to start
-// moving up or start moving down. A move action will only occur for a 1-second
-// interval, which is configured by the desk.
-func (d *Desk) MoveDirection(direction Direction) error {
-	actionArgs := []uint8{0x47, 0x00}
-
-	if direction == DOWN {
-		actionArgs = []uint8{0x46, 0x00}
-	}
-
-	if _, err := d.getCharacteristic(UuidCommand).WriteWithoutResponse(actionArgs); err != nil {
-		return fmt.Errorf("%s: %w", bluetoothError.Error(), err)
-	}
-
 	return nil
 }
 
-func (d *Desk) getCharacteristic(uuid bluetooth.UUID) *bluetooth.DeviceCharacteristic {
-	for _, characteristic := range d.serviceCharacteristics {
-		if characteristic.UUID() == uuid {
-			return &characteristic
-		}
+func (d *Desk) stopWatchingHeight() error {
+	if err := d.height.EnableNotifications(nil); err != nil {
+		return fmt.Errorf("disable desk height notifications: %w", err)
 	}
-
 	return nil
 }
 
-// Converts the raw height response from the desk into meters.
-func bytesToMeters(raw []uint8) float64 {
-	var highByte int
-	var lowByte int
+func (d *Desk) finishWatchingHeight(err *error) {
+	if stopErr := d.stopWatchingHeight(); stopErr != nil {
+		*err = errors.Join(*err, stopErr)
+	}
+}
 
-	highByte = int(raw[1])
-	lowByte = int(raw[0])
-
-	number := (highByte << 8) + lowByte
-	return (float64(number) / 10000.0) + MinHeight
+func decodeHeight(data []byte) (float64, bool) {
+	if len(data) < heightBytes {
+		return 0, false
+	}
+	return MinHeight + float64(binary.LittleEndian.Uint16(data))/10000, true
 }
